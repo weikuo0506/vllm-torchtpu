@@ -71,6 +71,30 @@ _prepared_select_op = None
 # Keys per block maximum that block top-k reduces on SparseCore for layers
 # without candidate publication: one maximum per half 16-lane vector.
 _BLOCK_TOPK_BLOCK = 8
+# Above this query count, per-query candidate gathering (`prepare_candidates`)
+# inflates temp HBM to ~16.6 GiB/core (T=2048, C=2048, B=8) and is slower than
+# tiled resident-K scoring with SparseCore candidate `block_topk`. Keeping
+# `rows <= PREPARED_CANDIDATE_MAX_ROWS` on the gathered path preserves decode.
+PREPARED_CANDIDATE_MAX_ROWS = 512
+# Contexts up to this width score resident-K and filter candidates on SparseCore
+# (covers 96K and 147K in <=0.75 GiB temp HBM); wider contexts chunk `prepare_candidates`.
+DENSE_CANDIDATE_MAX_WIDTH = 163840
+# Cap prefill tiles at 256 rows (~97 MiB at 99K width; 8 tiles for T=2048).
+_PREFILL_CHUNK_MAX_ROWS = 256
+
+
+def _prefill_chunk_rows(tokens: int, capacity: int, query_tile: int) -> int | None:
+    """Largest divisor of `tokens` that bounds a prefill score tile in HBM."""
+    cap = min(
+        tokens,
+        _PREFILL_CHUNK_MAX_ROWS,
+        max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1)),
+    )
+    for align in (32, 1):
+        for c in range(cap // align * align, query_tile - 1, -align):
+            if tokens % c == 0:
+                return c
+    return None
 
 
 def paged_fp8_indexer(
@@ -164,7 +188,7 @@ def uses_prepared_candidates(
     """Whether candidate layers score K gathered once per stage."""
     return (
         stage_cache is not None
-        and rows > 0
+        and 0 < rows <= PREPARED_CANDIDATE_MAX_ROWS
         and block_size in (8, 16, 32, 64, 128)
         and 0 < candidates.shape[1] * block_size < score_width
     )
@@ -524,8 +548,33 @@ def _select_fp8_indexer_jax(
         )
     if candidate_write and sparse_logits:
         raise ValueError("Candidate sources must not use sparse logits")
+    key_tile = dense_key_tile(width, layout.page_size, prefill_chunk_rows is not None)
+    query_tile = PACKED_FP8_MQA_CONFIG.query_tile
+    capacity = (width + key_tile - 1) // key_tile * key_tile
+    filter_candidates = (
+        sparse_logits
+        and prefill_chunk_rows is not None
+        and unordered
+        and width <= DENSE_CANDIDATE_MAX_WIDTH
+        and candidates.shape[1] > 0
+        and block_size in (8, 16, 32, 64, 128)
+        and tokens % prefill_chunk_rows == 0
+        and streaming_topk.is_supported(
+            width,
+            topk,
+            reconstruct_threshold=topk_reconstruction_threshold(topk),
+        )
+        and block_topk.is_supported(
+            prefill_chunk_rows,
+            capacity,
+            topk,
+            block_size,
+            candidate_blocks=candidates.shape[1],
+        )
+    )
     if (
         sparse_logits
+        and not filter_candidates
         and block_size in (8, 16, 32, 64, 128)
         and candidates.shape[1] * block_size < width
     ):
@@ -535,6 +584,33 @@ def _select_fp8_indexer_jax(
                 return jnp.full(
                     (q.shape[0], min(topk, width)), -1, jnp.int32
                 ), candidates
+            if (
+                prefill_chunk_rows is not None
+                and tokens > prefill_chunk_rows
+                and tokens % prefill_chunk_rows == 0
+            ):
+                # Unroll SparseCore gather chunks with barriers (like `select_serial`)
+                # to bound candidate-K HBM on very long contexts (256K-1M).
+                out = jnp.full((tokens, min(topk, width)), -1, jnp.int32)
+                packed = (q, weights, lengths, candidates, requests)
+                for idx in range(tokens // prefill_chunk_rows):
+                    start, out = jax.lax.optimization_barrier(
+                        (jnp.int32(idx * prefill_chunk_rows), out)
+                    )
+                    q_c, w_c, l_c, c_c, r_c = (
+                        jax.lax.dynamic_slice_in_dim(x, start, prefill_chunk_rows)
+                        for x in packed
+                    )
+                    gathered = prepare_candidates(
+                        banks, page_table, c_c, r_c, layout, block_size, width
+                    )
+                    sel_c = _score_and_select_candidates(
+                        q_c, w_c, l_c, gathered, topk, block_size, unordered, width
+                    )
+                    out = jax.lax.dynamic_update_slice_in_dim(
+                        out, sel_c, start, axis=0
+                    )
+                return out, candidates
             gathered_candidates = prepare_candidates(
                 banks, page_table, candidates, requests, layout, block_size, width
             )
@@ -549,31 +625,30 @@ def _select_fp8_indexer_jax(
                 width,
             ), candidates
 
-        return jax.lax.cond(
-            jnp.minimum(batch_max.max(), width) <= topk,
-            lambda: select_fp8_indexer_jax(
-                q,
-                banks,
-                page_table,
-                weights,
-                lengths,
-                candidates,
-                requests,
-                batch_max,
-                query_start_loc,
-                layout_args,
-                topk,
-                block_size,
-                False,
-                False,
-                unordered,
-                width,
-            ),
-            sparse,
+        return finish(
+            *jax.lax.cond(
+                jnp.minimum(batch_max.max(), width) <= topk,
+                lambda: select_fp8_indexer_jax(
+                    q,
+                    banks,
+                    page_table,
+                    weights,
+                    lengths,
+                    candidates,
+                    requests,
+                    batch_max,
+                    query_start_loc,
+                    layout_args,
+                    topk,
+                    block_size,
+                    False,
+                    False,
+                    unordered,
+                    width,
+                ),
+                sparse,
+            )
         )
-    key_tile = dense_key_tile(width, layout.page_size, prefill_chunk_rows is not None)
-    query_tile = PACKED_FP8_MQA_CONFIG.query_tile
-    capacity = (width + key_tile - 1) // key_tile * key_tile
     pages = page_table[:, : (width + layout.page_size - 1) // layout.page_size]
     pages = jnp.pad(
         pages,
@@ -610,7 +685,7 @@ def _select_fp8_indexer_jax(
         query_offsets = query_offsets.at[1:].add(padded - tokens)
     stream_select = (
         unordered
-        and not sparse_logits
+        and (not sparse_logits or filter_candidates)
         and streaming_topk.is_supported(
             width,
             topk,
@@ -631,11 +706,16 @@ def _select_fp8_indexer_jax(
     # rank the same SparseCore block maxima for their candidates. A prefill
     # tile of 256 x 65,536 selects in 113 us on SparseCore, against 180 us
     # for the streaming top-k, so scoring sets the pipeline's pace.
-    select_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
+    select_block = (
+        block_size if (publish_rows or filter_candidates) else _BLOCK_TOPK_BLOCK
+    )
+    cand_count = candidates.shape[1] if filter_candidates else 0
     block_select = (
         stream_select
         and chunk_rows is not None
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
+        and block_topk.is_supported(
+            chunk_rows, capacity, topk, select_block, candidate_blocks=cand_count
+        )
     )
     pool = banks[0] if len(banks) == 1 else banks
 
@@ -751,6 +831,11 @@ def _select_fp8_indexer_jax(
         row_lengths = jax.lax.dynamic_slice_in_dim(
             inputs[2], tile * chunk_rows, chunk_rows
         )
+        row_candidates = (
+            jax.lax.dynamic_slice_in_dim(inputs[3], tile * chunk_rows, chunk_rows)
+            if filter_candidates
+            else None
+        )
         if block_select:
             # One SparseCore pass ranks the block maxima for both outputs.
             return block_topk.block_topk(
@@ -759,6 +844,7 @@ def _select_fp8_indexer_jax(
                 k=topk,
                 block_size=select_block,
                 publish=candidates.shape[1] if publish_rows else 0,
+                candidate_blocks=row_candidates,
                 records=None
                 if tile_records is None
                 else (
@@ -787,7 +873,12 @@ def _select_fp8_indexer_jax(
 
     # Batch-wide short-context bypass: every visible key, as in the reference.
     # A select rather than a cond keeps the scoring path free of branches.
-    short = jnp.minimum(batch_max.max(), width) <= topk
+    # Skip when filtering candidates so caller-specified subsets stay exact.
+    short = (
+        jnp.asarray(False)
+        if filter_candidates
+        else (jnp.minimum(batch_max.max(), width) <= topk)
+    )
     ids = jnp.arange(topk, dtype=jnp.int32)
     visible = jnp.where(ids < lengths[:tokens, None], ids, -1)
     num_tiles = padded // chunk_rows
@@ -814,7 +905,12 @@ def _select_fp8_indexer_jax(
         and block_select
         and not publish_rows
         and block_topk.records_fit(
-            chunk_rows, capacity, topk, select_block, records[0].size
+            chunk_rows,
+            capacity,
+            topk,
+            select_block,
+            records[0].size,
+            candidate_blocks=cand_count,
         )
         else None
     )
@@ -938,28 +1034,34 @@ def select_fp8_indexer_tiles(
         score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
     )
     capacity = (score_width + width - 1) // width * width
-    chunk = max(
-        PACKED_FP8_MQA_CONFIG.query_tile,
-        _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
+    chunk = _prefill_chunk_rows(
+        q.shape[0], capacity, PACKED_FP8_MQA_CONFIG.query_tile
     )
     if (
-        width >= score_width
-        or chunk > q.shape[0]
-        or q.shape[0] % chunk
+        q.shape[0] <= PREPARED_CANDIDATE_MAX_ROWS
+        or chunk is None
         or candidate_write
-        or sparse_logits
         or not unordered
-        or topk > width
+        or topk > min(PACKED_FP8_WIDTH_STEP, score_width)
         or jax.default_backend() != "tpu"
     ):
         return _select_fp8_indexer_jax(*arguments, score_width, consume=consume)
 
-    # Score only the batch's live keys: 16,384-key steps while one resident K
-    # tile covers them, then powers of two up to the full score width.
-    # Scoring all 524,288 columns for a 147K-token context (73,728 keys) took
-    # 8.9 ms per 2,048-row chunk, against 1.8 ms for 57,344 keys in one tile.
-    step = PACKED_FP8_WIDTH_STEP
-    widths = list(range(width, PACKED_FP8_RESIDENT_KEYS + 1, step)) or [width]
+    # Score only the batch's live keys in 32,768-key resident steps (matching
+    # 16K runtime via 8,192-key `PACKED_FP8_LIVE_RUNG` stops while keeping
+    # 96K/147K to 4 compiled branches), then powers of two up to `score_width`.
+    step = 2 * PACKED_FP8_WIDTH_STEP
+    if score_width <= step:
+        return _select_fp8_indexer_jax(
+            *arguments,
+            score_width,
+            prefill_chunk_rows=chunk,
+            consume=consume,
+            records=records,
+        )
+    widths = list(
+        range(step, min(PACKED_FP8_RESIDENT_KEYS, score_width) + 1, step)
+    ) or [step]
     while widths[-1] < score_width:
         widths.append(min(2 * widths[-1], score_width))
     live = (requests >= 0) & (requests < page_table.shape[0])

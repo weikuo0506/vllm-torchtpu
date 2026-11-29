@@ -80,3 +80,84 @@ def test_block_topk(rows, width, distribution, publish):
             expected = np.full(publish, -1, np.int32)
             expected[: order.size] = np.sort(blocks[order])
             np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
+
+
+@pytest.mark.parametrize(
+    "rows,width,distribution",
+    [
+        (32, 49152, "random"),
+        (32, 98304, "relu"),
+        (32, 98304, "signed_zero"),
+        (32, 98304, "masked"),
+        (64, 148224, "random"),
+        (32, 524288, "random"),
+    ],
+)
+def test_block_topk_candidate_blocks(rows, width, distribution):
+    """Candidate-restricted SparseCore block_topk: duplicates, -1 padding, streamed."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    if not is_supported(rows, width, K, BLOCK, candidate_blocks=PUBLISH):
+        pytest.skip("Candidate block_topk shape does not fit SparseCore VMEM")
+    rng = np.random.default_rng(123)
+    scores = _scores(distribution, rows, width, rng)
+    lengths = rng.integers(0, width + 1, rows).astype(np.int32)
+    lengths[:6] = [0, 1, 511, 512, 513, width]
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
+    max_blk = width // BLOCK
+    cands = rng.integers(-10, max_blk + 10, size=(rows, PUBLISH)).astype(np.int32)
+    cands[:, 1] = cands[:, 0]  # Deliberate duplicate IDs + all-invalid row.
+    cands[6, :] = -1
+    lim = np.iinfo(np.int32).max
+    cands = np.sort(np.where(cands >= 0, cands, lim), axis=-1)
+    cands = np.where(cands == lim, -1, cands)
+
+    with_records = width <= 98304
+    page = 256
+    cols = -(-width // page)
+    table = rng.integers(0, 1024, size=(4, cols)).astype(np.int32)
+    row_reqs = (np.arange(rows) % 4).astype(np.int32)
+    records = (
+        (
+            jnp.asarray(table),
+            jnp.asarray(row_reqs),
+            jnp.asarray([0], jnp.int32),
+            page,
+        )
+        if with_records
+        else None
+    )
+    out = block_topk(
+        jnp.asarray(scores),
+        jnp.asarray(lengths),
+        k=K,
+        block_size=BLOCK,
+        candidate_blocks=jnp.asarray(cands),
+        records=records,
+    )
+    if with_records:
+        selected, physical, counts = (np.asarray(x) for x in out)
+    else:
+        selected = np.asarray(out)
+    for row, length in enumerate(lengths):
+        uniq_blks = np.unique(
+            cands[row][(cands[row] >= 0) & (cands[row] * BLOCK < length)]
+        )
+        allowed = np.zeros(width, dtype=bool)
+        for b in uniq_blks:
+            allowed[b * BLOCK : min((b + 1) * BLOCK, int(length))] = True
+        allowed &= scores[row] > -np.inf
+        ids = selected[row][selected[row] >= 0]
+        assert np.unique(ids).size == ids.size == min(K, int(allowed.sum()))
+        if ids.size:
+            assert allowed[ids].all()
+            rest = allowed.copy()
+            rest[ids] = False
+            if rest.any():
+                assert scores[row, ids].min() >= scores[row, rest].max()
+        if with_records:
+            assert int(counts[row, 0]) == ids.size
+            phys_valid = physical[row][selected[row] >= 0]
+            expected_phys = table[row_reqs[row], ids // page] * page + (ids % page)
+            np.testing.assert_array_equal(phys_valid, expected_phys)
+            assert (physical[row][selected[row] < 0] == -1).all()

@@ -1672,7 +1672,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             count
                             and tiled
                             and stage_cache is not None
-                            and self._source_attends
+                            and self._source_attends(
+                                count, capacity, stage_cache, index_cache
+                            )
                         ):
                             main_cache = source.kv_cache
                             pages = self._compressed_pages(
@@ -1891,18 +1893,29 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             stage_cache=stage_cache,
         )
 
-    @property
-    def _source_attends(self):
+    def _source_attends(self, count, capacity, stage_cache, index_cache):
         """Whether this layer's selection drives its attention in one program:
-        CSA2 with every query selected on this rank, from the full context."""
+        CSA2 with every query selected on this rank (full context or prefill
+        resident-K candidate filtering)."""
         indexer = self.indexer
-        return (
+        if not (
             self._csa2
             and indexer is not None
             and not self._all_indices_fit
             and get_tensor_model_parallel_world_size() == 1
-            and indexer.indexer_op.candidate_blocks is None
             and not indexer.indexer_op.candidate_write
+        ):
+            return False
+        if indexer.indexer_op.candidate_blocks is None:
+            return True
+        return hasattr(
+            index_cache, "banks"
+        ) and not indexer_fp8.uses_prepared_candidates(
+            count,
+            self.candidate_block_buffer[:count],
+            max(1, indexer.indexer_op.candidate_block_size),
+            max(1, capacity),
+            stage_cache,
         )
 
     def _compressed_pages(self, main_cache, source_meta, stage_cache):
@@ -2056,6 +2069,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 requests_part,
                 batch_max,
                 offsets_part,
+                candidates=candidates_part if has_candidates else None,
             )
         selected, published = indexer.indexer_op(
             q_part,

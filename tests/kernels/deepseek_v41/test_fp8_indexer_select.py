@@ -16,7 +16,11 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import 
     fp8_paged_mqa_logits,
 )
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_fp8 import (
+    PREPARED_CANDIDATE_MAX_ROWS,
+    _prefill_chunk_rows,
     select_fp8_indexer_jax,
+    select_fp8_indexer_tiles,
+    uses_prepared_candidates,
 )
 
 TOKENS, WIDTH, TOPK, PAGE = 288, 16384, 512, 256
@@ -125,3 +129,84 @@ def test_ragged_requests_select_top_scores(short):
         kth = np.sort(scores[row, : lengths[row]])[-TOPK]
         tolerance = 2e-2 * np.abs(scores[row, : lengths[row]]).max()
         assert scores[row, ids].min() >= kth - tolerance
+
+
+def test_prefill_candidate_threshold_and_chunk_divisor():
+    """Prefill row threshold and non-power-of-two score_width chunk divisor."""
+    import torch
+
+    cands = torch.empty((1, 2048), dtype=torch.int32)
+    cache = {}
+    for decode_rows in (1, 72, 288, PREPARED_CANDIDATE_MAX_ROWS):
+        assert uses_prepared_candidates(decode_rows, cands, 8, 98834, cache)
+    for prefill_rows in (PREPARED_CANDIDATE_MAX_ROWS + 1, 1024, 2048):
+        assert not uses_prepared_candidates(prefill_rows, cands, 8, 98834, cache)
+    assert _prefill_chunk_rows(2048, 99328, 6) == 256
+    assert _prefill_chunk_rows(2048, 148224, 6) == 256
+    assert _prefill_chunk_rows(2048, 1048576, 6) == 128
+    assert _prefill_chunk_rows(1024, 99328, 6) == 256
+
+
+@pytest.mark.parametrize("ctx_len", [16384, 32768], ids=["ctx16k", "ctx32k"])
+def test_prefill_candidate_filter_bounded_hbm(ctx_len):
+    """Prefill consumer layer at score_width=98834 uses bounded HBM and exact filtering."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    tokens, score_width, cand_blocks, block_size = 1024, 98834, 2048, 8
+    pages_per_req = ctx_len // PAGE
+    layout = PackedFP8Layout(pages_per_req + 8, page_size=PAGE)
+    rng = np.random.default_rng(31)
+    keys = jax.random.normal(
+        jax.random.key(5), (layout.pages * PAGE, 128), jnp.bfloat16
+    )
+    pool = _pack(keys, layout)
+    max_cols = -(-score_width // PAGE)
+    table = np.full((1, max_cols), -1, dtype=np.int32)
+    table[0, :pages_per_req] = rng.permutation(pages_per_req).astype(np.int32)
+    table_j = jnp.asarray(table)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    w = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+    lengths = jnp.asarray(ctx_len - tokens + 1 + np.arange(tokens), jnp.int32)
+    reqs = jnp.zeros((tokens,), jnp.int32)
+    offsets = jnp.asarray([0, tokens], jnp.int32)
+    bmax = jnp.asarray([ctx_len], jnp.int32)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
+
+    # Ascending candidate blocks with -1 suffix padding (matching `publish`).
+    len_np = np.asarray(lengths)
+    cands_np = np.full((tokens, cand_blocks), -1, dtype=np.int32)
+    for row in range(tokens):
+        live_blks = -(-int(len_np[row]) // block_size)
+        chosen = np.sort(rng.choice(live_blks, size=min(cand_blocks, live_blks), replace=False))
+        cands_np[row, : chosen.size] = chosen
+    cands_j = jnp.asarray(cands_np)
+
+    cons_fn = jax.jit(
+        lambda q0, w0, l0, c0: select_fp8_indexer_tiles(
+            q0,
+            (pool,),
+            table_j,
+            w0,
+            l0,
+            c0,
+            reqs,
+            bmax,
+            offsets,
+            layout_args,
+            TOPK,
+            block_size,
+            False,
+            True,
+            True,
+            score_width,
+        )[0]
+    )
+    cons_compiled = cons_fn.lower(q, w, lengths, cands_j).compile()
+    assert cons_compiled.memory_analysis().temp_size_in_bytes < 1.0 * 1024**3
+    sel_cons = np.asarray(cons_compiled(q, w, lengths, cands_j))
+    for row in (0, tokens // 2, tokens - 1):
+        ids = sel_cons[row][sel_cons[row] >= 0]
+        assert np.unique(ids).size == ids.size == TOPK
+        assert (ids < len_np[row]).all()
+        allowed = set(cands_np[row][cands_np[row] >= 0].tolist())
+        assert all((int(idx) // block_size) in allowed for idx in ids)

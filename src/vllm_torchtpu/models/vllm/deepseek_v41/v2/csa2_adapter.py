@@ -409,7 +409,7 @@ def _select_gather_attend(
         topk,
         block_size,
         False,
-        False,
+        candidates.shape[1] > 0,
         True,
         score_width,
         consume=consume,
@@ -920,6 +920,7 @@ def select_attention(
     metadata: torch.Tensor,
     bounds: torch.Tensor,
     *,
+    candidates: torch.Tensor | None = None,
     topk: int,
     block_size: int,
     score_width: int,
@@ -929,20 +930,26 @@ def select_attention(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A source layer's index selection and attention (`_select_gather_attend`).
 
-    The index arguments are those of the packed FP8 indexer's dense selection.
+    The index arguments are those of the packed FP8 indexer's selection (dense
+    or prefill candidate-filtered when ``candidates`` is non-empty).
     Returns the attention output and the main records, whose gathered KV is
     published to the stage's gathered-KV cache for the layers that reuse it.
     """
     from . import attention_kernels
 
     assert main.scale is not None
+    cand_arg = (
+        candidates.int()
+        if candidates is not None and candidates.shape[1] > 0
+        else index_lengths.new_empty((index_q.shape[0], 0), dtype=torch.int32)
+    )
     output, records, words, scales, counts = _ops["select_gather_attend"](
         index_q,
         index_cache.banks,
         index_table.int(),
         weights,
         index_lengths.flatten().int(),
-        index_lengths.new_empty((index_q.shape[0], 0), dtype=torch.int32),
+        cand_arg,
         requests.int(),
         batch_max.reshape(1).int(),
         index_starts.int(),
